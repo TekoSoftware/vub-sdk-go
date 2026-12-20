@@ -16,7 +16,7 @@ import (
 	"strings"
 	"time"
 
-	vub "github.com/TekoSoftware/vub-go"
+	vub "github.com/TekoSoftware/vub-sdk-go"
 )
 
 type spec struct {

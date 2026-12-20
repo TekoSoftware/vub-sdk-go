@@ -1,3 +1,3 @@
-module github.com/TekoSoftware/vub-go
+module github.com/TekoSoftware/vub-sdk-go
 
 go 1.22

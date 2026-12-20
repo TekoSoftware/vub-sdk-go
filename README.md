@@ -5,7 +5,7 @@
 ## Установка
 
 ```
-go get github.com/TekoSoftware/vub-go
+go get github.com/TekoSoftware/vub-sdk-go
 ```
 
 Модуль пока не опубликован. До публикации подключите папку репозитория директивой `replace` в `go.mod` вашего проекта.
