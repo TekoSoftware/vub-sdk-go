@@ -1,0 +1,511 @@
+{
+  "about": "Общие сценарии пяти библиотек. Один файл читают тестовый сервер stub.py и ведущие программы каждого языка. Видов ошибок (kind) тринадцать, имена совпадают во всех языках. Подстановки: {base} - адрес тестового сервера; \"@имя\" в теле ответа - заготовка из fixtures, остальные поля поверх неё.",
+  "forbidden": {
+    "about": "Ни в одном запросе нет значений о файле и ключа повтора.",
+    "body_keys": ["sha256", "size", "content_type", "extension", "name", "role", "video", "repeat_key"],
+    "header_words": ["idempotency", "sha", "md5", "checksum", "x-amz"],
+    "upload_body_keys_allowed": ["project", "files"]
+  },
+  "fixtures": {
+    "upload": {"task": "t1", "state": "awaiting_upload", "expires_at": "2099-01-01T00:00:00Z",
+      "upload": {"video": {"url": "{base}/put/t1-video", "method": "PUT", "headers": {}}, "files": {}}},
+    "upload_wm": {"task": "t1", "state": "awaiting_upload", "expires_at": "2099-01-01T00:00:00Z",
+      "upload": {"video": {"url": "{base}/put/t1-video", "method": "PUT", "headers": {}},
+                 "files": {"watermark": {"url": "{base}/put/t1-watermark", "method": "PUT", "headers": {}}}}},
+    "confirm": {"task": "t1", "state": "queued", "price": 1.24, "balance": 98.76, "warnings": [], "retry_after": 0},
+    "status": {"task": "t1", "state": "processing", "reason": null, "price": 1.24, "spent": 1.24, "progress": 0,
+      "status_text": null, "queue_ahead": 0, "queue_position": null, "file_name": null, "url": null,
+      "url_expires_at": null, "expires_at": null, "retry_after": 0},
+    "done": {"task": "t1", "state": "done", "reason": null, "price": 1.24, "spent": 1.24, "progress": 100,
+      "status_text": null, "queue_ahead": 0, "queue_position": null, "file_name": "t1.mp4",
+      "url": "{base}/get/t1-result", "url_expires_at": "2099-01-02T00:00:00Z", "expires_at": "2099-01-02T00:00:00Z",
+      "retry_after": null},
+    "quote": {"price": 1.24, "reserve": 1.24, "parts": {"gp": 0.62, "complexity": 2.0, "video": 1.24, "similarity_check": 0},
+      "balance": 100.0, "remaining": null, "enough": true, "warnings": []},
+    "balance": {"balance": 100.0, "remaining": 40.0},
+    "cancel": {"task": "t1", "state": "cancelled", "refunded": 0.62, "balance": 99.38}
+  },
+  "scenarios": [
+    {
+      "name": "create_and_wait",
+      "files": {"clip.mp4": 4096},
+      "ops": [{"op": "create_and_wait", "file": "clip.mp4"}],
+      "server": {
+        "uploads": [{"status": 201, "body": {"@": "upload"}}],
+        "put": [{"status": 200}],
+        "confirm": [{"status": 200, "body": {"@": "confirm"}}],
+        "status": [{"status": 200, "body": {"@": "status", "state": "queued"}},
+                   {"status": 200, "body": {"@": "status", "progress": 42}},
+                   {"status": 200, "body": {"@": "done"}}]
+      },
+      "expect": {
+        "results": [{"ok": true, "value": {"task": "t1", "state": "done", "url": "{base}/get/t1-result", "file_name": "t1.mp4", "price": 1.24}}],
+        "routes": ["POST /uploads", "PUT /put/t1-video", "POST /tasks/t1/confirm", "GET /tasks/t1", "GET /tasks/t1", "GET /tasks/t1"]
+      }
+    },
+    {
+      "name": "create_and_wait_with_request_files",
+      "files": {"clip.mp4": 2048, "wm.png": 300},
+      "ops": [{"op": "create_and_wait", "file": "clip.mp4", "files": {"watermark": "wm.png"}}],
+      "server": {
+        "uploads": [{"status": 201, "body": {"@": "upload_wm"}}],
+        "put": [{"status": 200}],
+        "confirm": [{"status": 200, "body": {"@": "confirm"}}],
+        "status": [{"status": 200, "body": {"@": "done"}}]
+      },
+      "expect": {
+        "results": [{"ok": true, "value": {"state": "done"}}],
+        "routes": ["POST /uploads", "PUT /put/t1-video", "PUT /put/t1-watermark", "POST /tasks/t1/confirm", "GET /tasks/t1"],
+        "upload_body": {"project": 1042, "files": ["watermark"]}
+      }
+    },
+    {
+      "name": "steps",
+      "files": {"clip.mp4": 1024},
+      "ops": [
+        {"op": "balance"},
+        {"op": "upload", "file": "clip.mp4"},
+        {"op": "quote", "task": "t1"},
+        {"op": "confirm", "task": "t1"},
+        {"op": "wait", "task": "t1"},
+        {"op": "download", "task": "t1", "path": "result.mp4"},
+        {"op": "cancel", "task": "t1"}
+      ],
+      "server": {
+        "balance": [{"status": 200, "body": {"@": "balance"}}],
+        "uploads": [{"status": 201, "body": {"@": "upload"}}],
+        "put": [{"status": 200}],
+        "quote": [{"status": 200, "body": {"@": "quote"}}],
+        "confirm": [{"status": 200, "body": {"@": "confirm"}}],
+        "status": [{"status": 200, "body": {"@": "done"}}],
+        "cancel": [{"status": 200, "body": {"@": "cancel", "state": "done", "refunded": 0.0}}]
+      },
+      "expect": {
+        "results": [
+          {"ok": true, "value": {"balance": 100.0, "remaining": 40.0}},
+          {"ok": true, "value": {"task": "t1", "state": "awaiting_upload"}},
+          {"ok": true, "value": {"price": 1.24, "enough": true, "balance": 100.0}},
+          {"ok": true, "value": {"task": "t1", "state": "queued", "price": 1.24, "balance": 98.76}},
+          {"ok": true, "value": {"state": "done", "url": "{base}/get/t1-result"}},
+          {"ok": true, "value": {"path": "result.mp4", "size": 17, "sha256": "@ready"}},
+          {"ok": true, "value": {"task": "t1", "refunded": 0.0}}
+        ],
+        "routes": ["GET /balance", "POST /uploads", "PUT /put/t1-video", "POST /quote", "POST /tasks/t1/confirm", "GET /tasks/t1", "GET /tasks/t1", "GET /get/t1-result", "POST /tasks/t1/cancel"]
+      }
+    },
+    {
+      "name": "progress_callback",
+      "files": {"clip.mp4": 512},
+      "ops": [{"op": "create_and_wait", "file": "clip.mp4"}],
+      "server": {
+        "uploads": [{"status": 201, "body": {"@": "upload"}}],
+        "put": [{"status": 200}],
+        "confirm": [{"status": 200, "body": {"@": "confirm"}}],
+        "status": [{"status": 200, "body": {"@": "status", "state": "queued", "status_text": "Waiting for a worker"}},
+                   {"status": 200, "body": {"@": "status", "progress": 10}},
+                   {"status": 200, "body": {"@": "status", "progress": 10}},
+                   {"status": 200, "body": {"@": "status", "progress": 55, "status_text": "Rendering"}},
+                   {"status": 200, "body": {"@": "done"}}]
+      },
+      "expect": {
+        "results": [{"ok": true, "value": {"state": "done"}}],
+        "events": [[0, "queued", null], [10, "processing", null], [55, "processing", null], [100, "done", null]]
+      }
+    },
+    {
+      "name": "error_invalid_key",
+      "files": {"clip.mp4": 512},
+      "ops": [{"op": "create_and_wait", "file": "clip.mp4"}],
+      "server": {"uploads": [{"status": 401, "body": {"error": {"code": "invalid_key", "message": "the key is not valid", "field": null}}}]},
+      "expect": {
+        "results": [{"ok": false, "error": {"kind": "invalid_key", "code": "invalid_key", "status": 401}}],
+        "routes": ["POST /uploads"]
+      }
+    },
+    {
+      "name": "error_no_credits",
+      "files": {"clip.mp4": 512},
+      "ops": [{"op": "create_and_wait", "file": "clip.mp4"}],
+      "server": {
+        "uploads": [{"status": 201, "body": {"@": "upload"}}],
+        "put": [{"status": 200}],
+        "confirm": [{"status": 402, "headers": {"Retry-After": "1"},
+          "body": {"error": {"code": "insufficient_credits", "message": "Not enough credits. The file was deleted. Top up the balance; the timeout is lifted by a top-up.",
+                             "field": null, "price": 1.24, "balance": 0.5, "retry_after": 1, "lifted_by_top_up": true}}}]
+      },
+      "expect": {
+        "results": [{"ok": false, "error": {"kind": "insufficient_credits", "code": "insufficient_credits", "status": 402,
+                      "price": 1.24, "balance": 0.5, "retry_after": 1, "lifted_by_top_up": true}}],
+        "routes": ["POST /uploads", "PUT /put/t1-video", "POST /tasks/t1/confirm"]
+      }
+    },
+    {
+      "name": "error_storage_unavailable_is_busy_and_names_the_request",
+      "options": {"busy_attempts": 2, "retry_delay": 0.01},
+      "files": {"clip.mp4": 512},
+      "ops": [{"op": "create_and_wait", "file": "clip.mp4"}],
+      "server": {
+        "uploads": [{"status": 201, "body": {"@": "upload"}}],
+        "put": [{"status": 200}],
+        "confirm": [{"status": 503, "headers": {"Retry-After": "0", "X-Request-Id": "req_0123456789abcdef0123"},
+                     "body": {"error": {"code": "storage_unavailable", "message": "The file storage does not answer now.", "field": null,
+                                        "retry_after": 0, "request_id": "req_0123456789abcdef0123"}}}]
+      },
+      "expect": {
+        "results": [{"ok": false, "error": {"kind": "busy", "code": "storage_unavailable", "status": 503, "retry_after": 0,
+                      "request_id": "req_0123456789abcdef0123"}}],
+        "routes": ["POST /uploads", "PUT /put/t1-video", "POST /tasks/t1/confirm", "POST /tasks/t1/confirm"]
+      }
+    },
+    {
+      "name": "error_request_id_from_the_header",
+      "files": {"clip.mp4": 512},
+      "ops": [{"op": "upload", "file": "clip.mp4"}],
+      "server": {"uploads": [{"status": 500, "headers": {"X-Request-Id": "req_header_only_0001"},
+                              "body": {"error": {"code": "internal_error", "message": "The server could not process the request.", "field": null}}}]},
+      "expect": {
+        "results": [{"ok": false, "error": {"kind": "request_failed", "code": "internal_error", "status": 500,
+                      "request_id": "req_header_only_0001"}}],
+        "routes": ["POST /uploads"]
+      }
+    },
+    {
+      "name": "error_daily_limit",
+      "files": {"clip.mp4": 512},
+      "ops": [{"op": "create_and_wait", "file": "clip.mp4"}],
+      "server": {
+        "uploads": [{"status": 201, "body": {"@": "upload"}}],
+        "put": [{"status": 200}],
+        "confirm": [{"status": 402, "body": {"error": {"code": "key_daily_limit", "message": "The daily credit limit of this API key is reached.",
+                             "field": null, "price": 1.24, "remaining": 0.3, "retry_after": 1, "lifted_by_top_up": false}}}]
+      },
+      "expect": {
+        "results": [{"ok": false, "error": {"kind": "key_daily_limit", "code": "key_daily_limit", "price": 1.24, "remaining": 0.3, "lifted_by_top_up": false}}]
+      }
+    },
+    {
+      "name": "error_credit_timeout",
+      "files": {"clip.mp4": 512},
+      "ops": [{"op": "create_and_wait", "file": "clip.mp4"}],
+      "server": {"uploads": [{"status": 429, "headers": {"Retry-After": "2"},
+        "body": {"error": {"code": "credit_timeout", "message": "Address issue is paused after a refusal by credits; a top-up lifts the pause.",
+                           "field": null, "retry_after": 2, "lifted_by_top_up": true}}}]},
+      "expect": {
+        "results": [{"ok": false, "error": {"kind": "credit_timeout", "code": "credit_timeout", "status": 429, "retry_after": 2, "lifted_by_top_up": true}}],
+        "routes": ["POST /uploads"]
+      }
+    },
+    {
+      "name": "credit_timeout_wait_by_option",
+      "options": {"wait_credit_timeout": true},
+      "files": {"clip.mp4": 512},
+      "ops": [{"op": "create_and_wait", "file": "clip.mp4"}],
+      "server": {
+        "uploads": [{"status": 429, "headers": {"Retry-After": "1"},
+                     "body": {"error": {"code": "credit_timeout", "message": "paused", "field": null, "retry_after": 1, "lifted_by_top_up": true}}},
+                    {"status": 201, "body": {"@": "upload"}}],
+        "put": [{"status": 200}],
+        "confirm": [{"status": 200, "body": {"@": "confirm"}}],
+        "status": [{"status": 200, "body": {"@": "done"}}]
+      },
+      "expect": {
+        "results": [{"ok": true, "value": {"state": "done"}}],
+        "routes": ["POST /uploads", "POST /uploads", "PUT /put/t1-video", "POST /tasks/t1/confirm", "GET /tasks/t1"],
+        "events_include": [[0, "credit_timeout", null]]
+      }
+    },
+    {
+      "name": "error_file_rejected",
+      "files": {"clip.mp4": 512},
+      "ops": [{"op": "create_and_wait", "file": "clip.mp4"}],
+      "server": {
+        "uploads": [{"status": 201, "body": {"@": "upload"}}],
+        "put": [{"status": 200}],
+        "confirm": [{"status": 413, "body": {"error": {"code": "too_large", "message": "the file is larger than 1 GiB", "field": "video"}}}]
+      },
+      "expect": {
+        "results": [{"ok": false, "error": {"kind": "file_rejected", "code": "too_large", "status": 413, "field": "video"}}],
+        "routes": ["POST /uploads", "PUT /put/t1-video", "POST /tasks/t1/confirm"]
+      }
+    },
+    {
+      "name": "error_task_failed",
+      "files": {"clip.mp4": 512},
+      "ops": [{"op": "create_and_wait", "file": "clip.mp4"}],
+      "server": {
+        "uploads": [{"status": 201, "body": {"@": "upload"}}],
+        "put": [{"status": 200}],
+        "confirm": [{"status": 200, "body": {"@": "confirm"}}],
+        "status": [{"status": 200, "body": {"@": "status", "progress": 30}},
+                   {"status": 200, "body": {"@": "status", "state": "failed", "reason": {"code": "render_failed", "text": "the video could not be created"}}}]
+      },
+      "expect": {
+        "results": [{"ok": false, "error": {"kind": "task_failed", "code": "render_failed", "task": "t1", "state": "failed", "message": "the video could not be created"}}]
+      }
+    },
+    {
+      "name": "error_request_failed",
+      "files": {"clip.mp4": 512},
+      "ops": [{"op": "upload", "file": "clip.mp4"}],
+      "server": {"uploads": [{"status": 404, "body": {"error": {"code": "not_found", "message": "not found", "field": null}}}]},
+      "expect": {
+        "results": [{"ok": false, "error": {"kind": "request_failed", "code": "not_found", "status": 404}}],
+        "routes": ["POST /uploads"]
+      }
+    },
+    {
+      "name": "error_network",
+      "options": {"max_attempts": 3, "retry_delay": 0.01},
+      "files": {"clip.mp4": 512},
+      "ops": [{"op": "create_and_wait", "file": "clip.mp4"}],
+      "server": {"uploads": [{"fault": "drop_before"}]},
+      "expect": {
+        "results": [{"ok": false, "error": {"kind": "connection_lost"}}],
+        "routes": ["POST /uploads", "POST /uploads", "POST /uploads"]
+      }
+    },
+    {
+      "name": "error_busy",
+      "options": {"busy_attempts": 3, "retry_delay": 0.01},
+      "files": {"clip.mp4": 512},
+      "ops": [{"op": "create_and_wait", "file": "clip.mp4"}],
+      "server": {
+        "uploads": [{"status": 201, "body": {"@": "upload"}}],
+        "put": [{"status": 200}],
+        "confirm": [{"status": 503, "headers": {"Retry-After": "0"},
+                     "body": {"error": {"code": "busy", "message": "the server is busy", "field": null, "retry_after": 0, "scope": "server"}}}]
+      },
+      "expect": {
+        "results": [{"ok": false, "error": {"kind": "busy", "code": "busy", "status": 503, "retry_after": 0}}],
+        "routes": ["POST /uploads", "PUT /put/t1-video", "POST /tasks/t1/confirm", "POST /tasks/t1/confirm", "POST /tasks/t1/confirm"]
+      }
+    },
+    {
+      "name": "wait_unlimited",
+      "options": {"poll_interval": 0.001},
+      "files": {"clip.mp4": 512},
+      "ops": [{"op": "create_and_wait", "file": "clip.mp4"}],
+      "server": {
+        "uploads": [{"status": 201, "body": {"@": "upload"}}],
+        "put": [{"status": 200}],
+        "confirm": [{"status": 200, "body": {"@": "confirm"}}],
+        "status": [{"status": 200, "body": {"@": "status", "progress": 50}, "times": 80}, {"status": 200, "body": {"@": "done"}}]
+      },
+      "expect": {"results": [{"ok": true, "value": {"state": "done"}}], "count": {"GET /tasks/t1": 81}}
+    },
+    {
+      "name": "wait_in_queue",
+      "options": {"poll_interval": 0.001},
+      "files": {"clip.mp4": 512},
+      "ops": [{"op": "create_and_wait", "file": "clip.mp4"}],
+      "server": {
+        "uploads": [{"status": 201, "body": {"@": "upload"}}],
+        "put": [{"status": 200}],
+        "confirm": [{"status": 202, "body": {"@": "confirm", "state": "waiting", "queue_position": 3}}],
+        "status": [{"status": 200, "body": {"@": "status", "state": "waiting", "queue_position": 3}},
+                   {"status": 200, "body": {"@": "status", "state": "waiting", "queue_position": 2}},
+                   {"status": 200, "body": {"@": "status", "state": "waiting", "queue_position": 1}},
+                   {"status": 200, "body": {"@": "status", "state": "queued"}},
+                   {"status": 200, "body": {"@": "status", "progress": 50}},
+                   {"status": 200, "body": {"@": "done"}}]
+      },
+      "expect": {
+        "results": [{"ok": true, "value": {"state": "done"}}],
+        "count": {"POST /tasks/t1/confirm": 1},
+        "events": [[0, "waiting", 3], [0, "waiting", 2], [0, "waiting", 1], [0, "queued", null], [50, "processing", null], [100, "done", null]]
+      }
+    },
+    {
+      "name": "wait_with_limit",
+      "options": {"poll_interval": 0.02},
+      "files": {"clip.mp4": 512},
+      "ops": [{"op": "create_and_wait", "file": "clip.mp4", "timeout": 0.3}],
+      "server": {
+        "uploads": [{"status": 201, "body": {"@": "upload"}}],
+        "put": [{"status": 200}],
+        "confirm": [{"status": 200, "body": {"@": "confirm"}}],
+        "status": [{"status": 200, "body": {"@": "status", "progress": 5}}]
+      },
+      "expect": {"results": [{"ok": false, "error": {"kind": "wait_timeout", "task": "t1"}}]}
+    },
+    {
+      "name": "wait_pause_is_not_below_the_floor",
+      "options": {"poll_interval": 0.001, "min_poll_interval": 0.3},
+      "files": {"clip.mp4": 512},
+      "ops": [{"op": "create_and_wait", "file": "clip.mp4"}],
+      "server": {
+        "uploads": [{"status": 201, "body": {"@": "upload"}}],
+        "put": [{"status": 200}],
+        "confirm": [{"status": 200, "body": {"@": "confirm"}}],
+        "status": [{"status": 200, "body": {"@": "status", "progress": 10}},
+                   {"status": 200, "body": {"@": "status", "progress": 50}},
+                   {"status": 200, "body": {"@": "done"}}]
+      },
+      "expect": {"results": [{"ok": true, "value": {"state": "done"}}], "count": {"GET /tasks/t1": 3},
+                 "min_gap": {"GET /tasks/t1": 0.3}}
+    },
+    {
+      "name": "wait_follows_retry_after_of_a_rate_limited_poll",
+      "options": {"poll_interval": 0.001, "min_poll_interval": 0.1},
+      "files": {"clip.mp4": 512},
+      "ops": [{"op": "create_and_wait", "file": "clip.mp4"}],
+      "server": {
+        "uploads": [{"status": 201, "body": {"@": "upload"}}],
+        "put": [{"status": 200}],
+        "confirm": [{"status": 200, "body": {"@": "confirm"}}],
+        "status": [{"status": 429, "headers": {"Retry-After": "1"},
+                    "body": {"error": {"code": "rate_limited", "message": "Ask for the status of one task not more often than once in 2 seconds. Repeat the request later.",
+                                       "field": null, "retry_after": 1}}},
+                   {"status": 200, "body": {"@": "done"}}]
+      },
+      "expect": {"results": [{"ok": true, "value": {"state": "done"}}], "count": {"GET /tasks/t1": 2},
+                 "min_gap": {"GET /tasks/t1": 0.9}}
+    },
+    {
+      "name": "status_connection_loss",
+      "options": {"poll_interval": 0.001, "retry_delay": 0.01},
+      "files": {"clip.mp4": 512},
+      "ops": [{"op": "create_and_wait", "file": "clip.mp4"}],
+      "server": {
+        "uploads": [{"status": 201, "body": {"@": "upload"}}],
+        "put": [{"status": 200}],
+        "confirm": [{"status": 200, "body": {"@": "confirm"}}],
+        "status": [{"status": 200, "body": {"@": "status", "progress": 20}},
+                   {"fault": "drop_before", "times": 8},
+                   {"status": 200, "body": {"@": "done"}}]
+      },
+      "expect": {
+        "results": [{"ok": true, "value": {"state": "done"}}],
+        "events_include": [[20, "processing", null], [20, "reconnecting", null], [100, "done", null]],
+        "text_of": {"reconnecting": "Переподключаюсь"}
+      }
+    },
+    {
+      "name": "key_parameter",
+      "env": {"VUB_KEY": "vub_from_environment"},
+      "clients": {"main": {"key": "vub_from_parameter", "project": 1042}},
+      "files": {"clip.mp4": 512},
+      "ops": [{"op": "upload", "client": "main", "file": "clip.mp4"}],
+      "server": {"uploads": [{"status": 201, "body": {"@": "upload"}}], "put": [{"status": 200}]},
+      "expect": {"results": [{"ok": true, "value": {"task": "t1"}}], "auth": ["Bearer vub_from_parameter", "-"]}
+    },
+    {
+      "name": "two_clients_two_keys",
+      "clients": {"a": {"key": "vub_key_a", "project": 1}, "b": {"key": "vub_key_b", "project": 2}},
+      "files": {"clip.mp4": 512},
+      "ops": [{"op": "upload", "client": "a", "file": "clip.mp4"}, {"op": "upload", "client": "b", "file": "clip.mp4"}],
+      "server": {"uploads": [{"status": 201, "body": {"@": "upload"}}], "put": [{"status": 200}]},
+      "expect": {
+        "results": [{"ok": true, "value": {"task": "t1"}}, {"ok": true, "value": {"task": "t1"}}],
+        "auth": ["Bearer vub_key_a", "-", "Bearer vub_key_b", "-"],
+        "upload_projects": [1, 2]
+      }
+    },
+    {
+      "name": "key_from_environment_only_if_no_parameter",
+      "env": {"VUB_KEY": "vub_from_environment"},
+      "clients": {"main": {"project": 1042}},
+      "files": {"clip.mp4": 512},
+      "ops": [{"op": "upload", "client": "main", "file": "clip.mp4"}],
+      "server": {"uploads": [{"status": 201, "body": {"@": "upload"}}], "put": [{"status": 200}]},
+      "expect": {"results": [{"ok": true, "value": {"task": "t1"}}], "auth": ["Bearer vub_from_environment", "-"]}
+    },
+    {
+      "name": "key_missing",
+      "clients": {"main": {"project": 1042}},
+      "files": {"clip.mp4": 512},
+      "ops": [{"op": "upload", "client": "main", "file": "clip.mp4"}],
+      "server": {},
+      "expect": {"results": [{"ok": false, "error": {"kind": "invalid_key", "code": "no_key"}}], "routes": []}
+    },
+    {
+      "name": "upload_resumed",
+      "options": {"retry_delay": 0.01},
+      "files": {"clip.mp4": 200000},
+      "ops": [{"op": "create_and_wait", "file": "clip.mp4"}],
+      "server": {
+        "uploads": [{"status": 201, "body": {"@": "upload"}}],
+        "put": [{"fault": "drop_mid_put"}, {"fault": "drop_after"}, {"status": 200}],
+        "confirm": [{"status": 200, "body": {"@": "confirm"}}],
+        "status": [{"status": 200, "body": {"@": "done"}}]
+      },
+      "expect": {
+        "results": [{"ok": true, "value": {"state": "done"}}],
+        "routes": ["POST /uploads", "PUT /put/t1-video", "PUT /put/t1-video", "PUT /put/t1-video", "POST /tasks/t1/confirm", "GET /tasks/t1"],
+        "last_put_whole_file": true
+      }
+    },
+    {
+      "name": "confirm_replayed",
+      "options": {"retry_delay": 0.01},
+      "files": {"clip.mp4": 512},
+      "ops": [{"op": "create_and_wait", "file": "clip.mp4"}],
+      "server": {
+        "uploads": [{"status": 201, "body": {"@": "upload"}}],
+        "put": [{"status": 200}],
+        "confirm": [{"fault": "drop_after"}, {"status": 200, "body": {"@": "confirm"}}],
+        "status": [{"status": 200, "body": {"@": "done"}}]
+      },
+      "expect": {
+        "results": [{"ok": true, "value": {"state": "done"}}],
+        "routes": ["POST /uploads", "PUT /put/t1-video", "POST /tasks/t1/confirm", "POST /tasks/t1/confirm", "GET /tasks/t1"]
+      }
+    },
+    {
+      "name": "confirm_in_progress_is_repeated",
+      "options": {"retry_delay": 0.01},
+      "files": {"clip.mp4": 512},
+      "ops": [{"op": "create_and_wait", "file": "clip.mp4"}],
+      "server": {
+        "uploads": [{"status": 201, "body": {"@": "upload"}}],
+        "put": [{"status": 200}],
+        "confirm": [{"status": 409, "headers": {"Retry-After": "0"}, "body": {"error": {"code": "confirm_in_progress", "message": "still running", "field": null, "retry_after": 0}}},
+                    {"status": 200, "body": {"@": "confirm"}}],
+        "status": [{"status": 200, "body": {"@": "done"}}]
+      },
+      "expect": {"results": [{"ok": true, "value": {"state": "done"}}], "count": {"POST /tasks/t1/confirm": 2}}
+    },
+    {
+      "name": "cancel_one",
+      "files": {},
+      "ops": [{"op": "cancel", "task": "t1"}],
+      "server": {"cancel": [{"status": 200, "body": {"@": "cancel"}}]},
+      "expect": {"results": [{"ok": true, "value": {"task": "t1", "state": "cancelled", "refunded": 0.62, "balance": 99.38}}], "routes": ["POST /tasks/t1/cancel"]}
+    },
+    {
+      "name": "error_cancel_timeout",
+      "files": {},
+      "ops": [{"op": "cancel", "task": "t1"}],
+      "server": {"cancel": [{"status": 429, "headers": {"Retry-After": "4"},
+        "body": {"error": {"code": "cancel_timeout", "message": "a series of fast cancels; cancelling stays available", "field": null, "retry_after": 4}}}]},
+      "expect": {"results": [{"ok": false, "error": {"kind": "cancel_timeout", "code": "cancel_timeout", "retry_after": 4}}], "routes": ["POST /tasks/t1/cancel"]}
+    },
+    {
+      "name": "error_too_many_cancels",
+      "files": {},
+      "ops": [{"op": "cancel_many", "tasks": ["t1", "t2"]}],
+      "server": {"cancel_many": [{"status": 429, "headers": {"Retry-After": "60"},
+        "body": {"error": {"code": "too_many_cancels", "message": "too many cancels in an hour", "field": null, "retry_after": 60}}}]},
+      "expect": {"results": [{"ok": false, "error": {"kind": "too_many_cancels", "code": "too_many_cancels", "retry_after": 60}}]}
+    },
+    {
+      "name": "cancel_many_in_batches",
+      "files": {},
+      "ops": [{"op": "cancel_many", "tasks_count": 250}],
+      "server": {},
+      "expect": {
+        "results": [{"ok": true, "value": {"count": 250, "cancelled": 249, "errors": {"not_found": 1}}}],
+        "count": {"POST /tasks/cancel": 3},
+        "batch_sizes": [100, 100, 50]
+      }
+    },
+    {
+      "name": "create_many_bounded",
+      "options": {"poll_interval": 0.001},
+      "files": {"clip.mp4": 256},
+      "ops": [{"op": "create_many", "file": "clip.mp4", "count": 300, "concurrency": 25}],
+      "server": {"auto": {"pool": 100}},
+      "expect": {"results": [{"ok": true, "value": {"count": 300, "done": 300, "errors": 0}}], "max_open_at_most": 25}
+    }
+  ]
+}
