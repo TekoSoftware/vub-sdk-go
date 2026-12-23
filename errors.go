@@ -69,6 +69,22 @@ func IsKind(err error, kind string) bool {
 	return errors.As(err, &found) && found.Kind == kind
 }
 
+// ofTask - любая ошибка после выдачи номера задания несёт этот номер. Ошибка не библиотеки (отмена ctx, диск)
+// оборачивается: errors.Is по причине работает как прежде.
+func ofTask(err error, task string) error {
+	if err == nil {
+		return nil
+	}
+	var e *Error
+	if errors.As(err, &e) {
+		if e.Task == "" {
+			e.Task = task
+		}
+		return err
+	}
+	return &Error{Kind: KindRequestFailed, Code: "interrupted", Message: err.Error(), Task: task, cause: err}
+}
+
 type apiError struct {
 	Code          string   `json:"code"`
 	Message       string   `json:"message"`

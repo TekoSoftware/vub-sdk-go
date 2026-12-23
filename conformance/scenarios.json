@@ -345,6 +345,40 @@
                  "min_gap": {"GET /tasks/t1": 0.3}}
     },
     {
+      "name": "download_waits_out_a_rate_limited_status",
+      "options": {"min_poll_interval": 0.1},
+      "files": {},
+      "ops": [{"op": "download", "task": "t1", "path": "result.mp4"}],
+      "server": {
+        "status": [
+          {"status": 429, "body": {"error": {"code": "rate_limited", "message": "Ask for the status of one task not more often than once in 2 seconds. Repeat the request later.", "field": null, "retry_after": 1}}},
+          {"status": 200, "body": {"@": "done"}}
+        ]
+      },
+      "expect": {
+        "results": [{"ok": true, "value": {"path": "result.mp4", "size": 17, "sha256": "@ready"}}],
+        "routes": ["GET /tasks/t1", "GET /tasks/t1", "GET /get/t1-result"],
+        "min_gap": {"GET /tasks/t1": 0.9}
+      }
+    },
+    {
+      "name": "download_keeps_the_poll_floor_after_a_rate_limited_status",
+      "options": {"min_poll_interval": 0.5},
+      "files": {},
+      "ops": [{"op": "download", "task": "t1", "path": "result.mp4"}],
+      "server": {
+        "status": [
+          {"status": 429, "body": {"error": {"code": "rate_limited", "message": "Ask for the status of one task not more often than once in 2 seconds. Repeat the request later.", "field": null, "retry_after": 0.001}}},
+          {"status": 200, "body": {"@": "done"}}
+        ]
+      },
+      "expect": {
+        "results": [{"ok": true, "value": {"path": "result.mp4", "size": 17, "sha256": "@ready"}}],
+        "routes": ["GET /tasks/t1", "GET /tasks/t1", "GET /get/t1-result"],
+        "min_gap": {"GET /tasks/t1": 0.5}
+      }
+    },
+    {
       "name": "wait_follows_retry_after_of_a_rate_limited_poll",
       "options": {"poll_interval": 0.001, "min_poll_interval": 0.1},
       "files": {"clip.mp4": 512},
@@ -417,6 +451,14 @@
       "ops": [{"op": "upload", "client": "main", "file": "clip.mp4"}],
       "server": {},
       "expect": {"results": [{"ok": false, "error": {"kind": "invalid_key", "code": "no_key"}}], "routes": []}
+    },
+    {
+      "name": "file_unreadable",
+      "files": {"clip.mp4": 512},
+      "unreadable": ["clip.mp4"],
+      "ops": [{"op": "upload", "file": "clip.mp4"}],
+      "server": {},
+      "expect": {"results": [{"ok": false, "error": {"kind": "file_rejected", "code": "file_unreadable"}}], "routes": []}
     },
     {
       "name": "upload_resumed",
@@ -506,6 +548,81 @@
       "ops": [{"op": "create_many", "file": "clip.mp4", "count": 300, "concurrency": 25}],
       "server": {"auto": {"pool": 100}},
       "expect": {"results": [{"ok": true, "value": {"count": 300, "done": 300, "errors": 0}}], "max_open_at_most": 25}
+    },
+    {
+      "name": "create_many_over_confirm_limit",
+      "options": {"poll_interval": 0.001, "retry_delay": 0.01},
+      "files": {"clip.mp4": 256},
+      "ops": [{"op": "create_many", "file": "clip.mp4", "count": 50, "concurrency": 10}],
+      "server": {"auto": {"pool": 100, "confirm_limit": 20, "window": 1.5}},
+      "expect": {"results": [{"ok": true, "value": {"count": 50, "done": 50, "errors": 0}}],
+        "count": {"POST /uploads": 50}, "refused_per_window_at_most": 10}
+    },
+    {
+      "name": "create_many_over_upload_limit",
+      "options": {"poll_interval": 0.001, "retry_delay": 0.01},
+      "files": {"clip.mp4": 256},
+      "ops": [{"op": "create_many", "file": "clip.mp4", "count": 50, "concurrency": 10}],
+      "server": {"auto": {"pool": 100, "upload_limit": 20, "window": 1.5}},
+      "expect": {"results": [{"ok": true, "value": {"count": 50, "done": 50, "errors": 0}}],
+        "refused_per_window_at_most": 10}
+    },
+    {
+      "name": "poll_survives_server_errors",
+      "options": {"poll_interval": 0.001, "retry_delay": 0.001},
+      "files": {"clip.mp4": 256},
+      "ops": [{"op": "create_and_wait", "file": "clip.mp4"}],
+      "server": {
+        "uploads": [{"status": 201, "body": {"@": "upload"}}], "put": [{"status": 200}],
+        "confirm": [{"status": 200, "body": {"@": "confirm"}}],
+        "status": [
+          {"status": 500, "body": {"error": {"code": "internal_error", "message": "x", "retry_after": 0}}},
+          {"status": 200, "body": {"@": "status"}},
+          {"status": 503, "times": 5, "body": {"error": {"code": "busy", "message": "x", "retry_after": 0}}},
+          {"status": 500, "times": 12, "body": {"error": {"code": "internal_error", "message": "x"}}},
+          {"status": 200, "body": {"@": "done"}}
+        ]
+      },
+      "expect": {"results": [{"ok": true, "value": {"task": "t1", "state": "done"}}]}
+    },
+    {
+      "name": "download_retries_server_errors",
+      "options": {"retry_delay": 0.001},
+      "ops": [{"op": "download", "task": "t1", "path": "out.mp4"}],
+      "server": {"status": [{"status": 200, "body": {"@": "done"}}],
+        "download": [{"status": 503}, {"status": 500}, {"echo": true}]},
+      "expect": {"results": [{"ok": true, "value": {"sha256": "@ready"}}], "count": {"GET /get/t1-result": 3}}
+    },
+    {
+      "name": "error_after_creation_names_the_task",
+      "files": {"clip.mp4": 256},
+      "ops": [
+        {"op": "create_and_wait", "file": "clip.mp4"},
+        {"op": "create_and_wait", "file": "clip.mp4"}
+      ],
+      "server": {
+        "uploads": [{"status": 201, "body": {"@": "upload"}}], "put": [{"status": 200}],
+        "confirm": [
+          {"status": 500, "body": {"error": {"code": "internal_error", "message": "x"}}},
+          {"status": 200, "body": {"@": "confirm"}}
+        ],
+        "status": [{"status": 404, "body": {"error": {"code": "not_found", "message": "x"}}}]
+      },
+      "expect": {"results": [
+        {"ok": false, "error": {"status": 500, "task": "t1"}},
+        {"ok": false, "error": {"status": 404, "task": "t1"}}
+      ]}
+    },
+    {
+      "name": "cancel_many_failure_keeps_done_results",
+      "ops": [{"op": "cancel_many", "tasks_count": 250}],
+      "server": {"cancel_many": [
+        {"echo": true},
+        {"status": 429, "headers": {"Retry-After": "60"},
+          "body": {"error": {"code": "rate_limited", "message": "x", "retry_after": 60}}}
+      ]},
+      "expect": {"results": [{"ok": false, "error": {"kind": "rate_limited", "items_done": 100}}],
+        "batch_sizes": [100, 100]}
     }
   ]
 }

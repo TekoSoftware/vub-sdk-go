@@ -95,14 +95,14 @@ def build(lang: str, out: Path, env: dict[str, str]) -> list[str]:
         return [*cmd, str(HERE / "driver.php")]
     if lang == "go":
         binary = out / "vubdriver"
-        done = subprocess.run(  # noqa: S603 - запуск среды языка с аргументами этого скрипта
+        done = subprocess.run(
             [*cmd, "build", "-o", str(binary), "./conformance"],
             cwd=ROOT, env=env, capture_output=True, text=True, timeout=600, check=False,
         )  # fmt: skip
         if done.returncode != 0:
             raise RuntimeError(done.stdout + done.stderr)
         return [str(binary)]
-    done = subprocess.run(  # noqa: S603 - запуск среды языка с аргументами этого скрипта
+    done = subprocess.run(
         [*cmd, "build", str(HERE / "Vub.Video.Conformance.csproj"), "-c", "Release", "-o", str(out / "cs"),
          "--nologo", "-v", "q"],
         cwd=ROOT, env=env, capture_output=True, text=True, timeout=900, check=False,
@@ -183,7 +183,7 @@ def run_driver(
     path = folder / "scenario.json"
     path.write_text(json.dumps(spec), encoding="utf-8")
     extra = {k: str(v) for k, v in scenario.get("env", {}).items()}
-    done = subprocess.run(  # noqa: S603 - запуск ведущей программы языка
+    done = subprocess.run(
         [*command, str(path)], cwd=folder, env={**env, **extra}, capture_output=True, text=True,
         timeout=timeout, check=False,
     )  # fmt: skip
@@ -289,6 +289,10 @@ def check(scenario: dict[str, Any], stub: Stub, out: dict[str, Any], folder: Pat
         sizes = [len(r.body["tasks"]) for r in stub.requests if r.label == "POST /tasks/cancel"]
         if sizes != expect["batch_sizes"]:
             problems.append(f"пачки отмены: {sizes}")
+    if "refused_per_window_at_most" in expect:  # впрок не больше окна одновременных
+        refused = stub.max_refused
+        if not 0 < refused <= expect["refused_per_window_at_most"]:
+            problems.append(f"отказано в окне: {refused}")
     if "max_open_at_most" in expect and stub.max_open > expect["max_open_at_most"]:
         problems.append(f"одновременно {stub.max_open}")
     return problems
@@ -303,6 +307,11 @@ def run_scenario(
         with tempfile.TemporaryDirectory(prefix="vub-conf-") as tmp:
             folder = Path(tmp)
             make_files(folder, scenario.get("files", {}))
+            for closed in scenario.get("unreadable", []):
+                (folder / closed).chmod(0)
+                if os.access(folder / closed, os.R_OK):
+                    sys.stdout.write("     под этим пользователем файл без права чтения читается: проверка пропущена\n")
+                    return []
             try:
                 out = run_driver(command, env, stub, folder, scenario)
             except RuntimeError as failure:
@@ -317,7 +326,7 @@ def run_scenario(
 
 
 def _peak(command: list[str], env: dict[str, str], spec: Path, folder: Path) -> tuple[dict[str, Any], int]:
-    done = subprocess.run(  # noqa: S603 - запуск ведущей программы языка
+    done = subprocess.run(
         [*command, str(spec)], cwd=folder, env=env, capture_output=True, text=True, timeout=900, check=False
     )
     if done.returncode != 0:
@@ -391,6 +400,32 @@ def extended_long_run(doc: dict[str, Any], command: list[str], env: dict[str, st
         return problems
 
 
+def report(lang: str, name: str, problems: list[str]) -> int:
+    sys.stdout.write(f"{'FAIL' if problems else 'ok  '} {lang} {name}\n")
+    for problem in problems:
+        sys.stdout.write(f"     {problem}\n")
+    return int(bool(problems))
+
+
+def run_scenarios(
+    doc: dict[str, Any], lang: str, wanted: set[str], command: list[str], env: dict[str, str]
+) -> int:
+    """Число сценариев с расхождением."""
+    return sum(
+        report(lang, scenario["name"], run_scenario(doc, scenario, command, env))
+        for scenario in sorted(doc["scenarios"], key=lambda item: item["name"])
+        if not wanted or scenario["name"] in wanted
+    )
+
+
+def run_extended(doc: dict[str, Any], lang: str, command: list[str], env: dict[str, str]) -> int:
+    """Число расширенных проверок с расхождением."""
+    checks = [("stream_256_mib", extended_stream)]
+    if lang in {"python", "javascript"}:
+        checks.append(("long_run_memory_flat", extended_long_run))
+    return sum(report(lang, name, function(doc, command, env)) for name, function in checks)
+
+
 def main(argv: list[str]) -> int:
     args = [a for a in argv if not a.startswith("--")]
     extended = "--extended" in argv
@@ -412,24 +447,9 @@ def main(argv: list[str]) -> int:
         except RuntimeError as failure:
             sys.stderr.write(f"сборка ведущей программы не удалась:\n{failure}\n")
             return 1
-        for scenario in sorted(doc["scenarios"], key=lambda item: item["name"]):
-            if wanted and scenario["name"] not in wanted:
-                continue
-            problems = run_scenario(doc, scenario, command, env)
-            sys.stdout.write(f"{'FAIL' if problems else 'ok  '} {lang} {scenario['name']}\n")
-            for problem in problems:
-                sys.stdout.write(f"     {problem}\n")
-            failed += bool(problems)
+        failed += run_scenarios(doc, lang, wanted, command, env)
         if extended:
-            checks = [("stream_256_mib", extended_stream)]
-            if lang in {"python", "javascript"}:
-                checks.append(("long_run_memory_flat", extended_long_run))
-            for name, function in checks:
-                problems = function(doc, command, env)
-                sys.stdout.write(f"{'FAIL' if problems else 'ok  '} {lang} {name}\n")
-                for problem in problems:
-                    sys.stdout.write(f"     {problem}\n")
-                failed += bool(problems)
+            failed += run_extended(doc, lang, command, env)
     sys.stdout.write(f"{'ПРОВАЛ' if failed else 'ПРОШЛО'}: расхождений {failed}\n")
     return 1 if failed else 0
 

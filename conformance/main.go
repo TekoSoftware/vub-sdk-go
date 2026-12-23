@@ -99,9 +99,13 @@ func filesOf(op map[string]any) map[string]string {
 	return files
 }
 
+// itemsDone - сколько результатов вернула отмена пачкой, в том числе вместе с ошибкой.
+var itemsDone int
+
 func errorOf(err *vub.Error) map[string]any {
 	out := map[string]any{
-		"kind": err.Kind, "code": err.Code, "status": nilIf(err.Status == 0, err.Status), "message": err.Message,
+		"items_done": itemsDone,
+		"kind":       err.Kind, "code": err.Code, "status": nilIf(err.Status == 0, err.Status), "message": err.Message,
 		"field": nilIf(err.Field == "", err.Field), "retry_after": ptr(err.RetryAfter), "task": nilIf(err.Task == "", err.Task),
 		"state": nilIf(err.State == "", err.State), "price": ptr(err.Price), "balance": ptr(err.Balance),
 		"remaining": ptr(err.Remaining), "reserve": ptr(err.Reserve), "request_id": nilIf(err.RequestID == "", err.RequestID),
@@ -208,6 +212,7 @@ func run(ctx context.Context, op map[string]any) (any, error) {
 			tasks[i] = fmt.Sprint(v)
 		}
 		items, balance, err := client.CancelMany(ctx, tasks)
+		itemsDone = len(items)
 		if err != nil {
 			return nil, err
 		}

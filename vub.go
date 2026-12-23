@@ -1,4 +1,4 @@
-// Package vub - клиент публичного API Video Unique Booster (категория «Видео»): порядок «адрес - передача файла -
+// Package vub - клиент публичного API Video Unique Booster: порядок «адрес - передача файла -
 // подтверждение - ход - ссылка».
 //
 // Библиотека не считает и не присылает хэш, размер, тип, расширение и имя файла, ключа повтора нет: она передаёт файл
@@ -20,16 +20,19 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 const (
 	defaultURL     = "https://cloud.videouniquebooster.com"
-	apiPath        = "/api/v1/video"
+	apiPath        = "/api/v1"
 	reconnecting   = "Переподключаюсь"
 	batchSize      = 100
 	confirmRepeats = 60
 	maxServerPause = 60 * time.Second
+	// limitPause - пауза после отказа по пределу, если сервер не назвал срок.
+	limitPause = 60 * time.Second
 )
 
 // Options - настройки клиента. Key не указан - берётся переменная окружения VUB_KEY. Project - номер проекта.
@@ -52,7 +55,7 @@ type Options struct {
 	HTTPClient        *http.Client
 }
 
-// Client - клиент одного ключа и одного проекта. Безопасен для одновременного использования из многих горутин.
+// Client - клиент одного API-ключа и одного проекта. Безопасен для одновременного использования из многих горутин.
 type Client struct {
 	key          string
 	project      int
@@ -149,14 +152,14 @@ type (
 	}
 )
 
-// NewClient создаёт клиент. Без ключа (параметр и VUB_KEY) возвращает ошибку вида invalid_key.
+// NewClient создаёт клиент. Без API-ключа (параметр и VUB_KEY) возвращает ошибку вида invalid_key.
 func NewClient(o Options) (*Client, error) {
 	key := o.Key
 	if key == "" {
 		key = os.Getenv("VUB_KEY")
 	}
 	if key == "" {
-		return nil, &Error{Kind: KindInvalidKey, Code: "no_key", Message: "no key: set Options.Key or VUB_KEY"}
+		return nil, &Error{Kind: KindInvalidKey, Code: "no_key", Message: "no API key: set Options.Key or VUB_KEY"}
 	}
 	root := o.BaseURL
 	if root == "" {
@@ -262,7 +265,7 @@ func (c *Client) call(ctx context.Context, method, path string, body any, out an
 	if attempts == 0 {
 		attempts = c.maxAttempts
 	}
-	lost, waited := 0, 0
+	lost, broken, waited := 0, 0, 0
 	for {
 		status, pause, ident, raw, err := c.once(ctx, method, path, body)
 		if err == nil && (status == 502 || status == 504 || (status == 503 && !json.Valid(raw))) {
@@ -288,6 +291,14 @@ func (c *Client) call(ctx context.Context, method, path string, body any, out an
 				}
 			}
 			return status, nil
+		}
+		if status == 500 && method == "GET" && broken+1 < attempts {
+			// Пауза с двух RetryDelay: задание сервер отвечает не чаще раза в 2 секунды.
+			broken++
+			if serr := sleep(ctx, c.backoff(broken+1)); serr != nil {
+				return 0, serr
+			}
+			continue
 		}
 		refusal := c.refusal(status, pause, ident, raw)
 		delay, again := c.serverPause(refusal, waited)
@@ -329,7 +340,7 @@ func (c *Client) serverPause(e *Error, waited int) (time.Duration, bool) {
 	return 0, false
 }
 
-// Balance - свободные кредиты и остаток суточного предела ключа (Remaining; nil - предела нет).
+// Balance - свободные кредиты и остаток суточного предела API-ключа (Remaining; nil - предела нет).
 func (c *Client) Balance(ctx context.Context) (*Balance, error) {
 	var out Balance
 	_, err := c.call(ctx, "GET", "/balance", nil, &out, 0)
@@ -356,9 +367,10 @@ func (c *Client) Upload(ctx context.Context, file string, o *CreateOptions) (*Up
 	for _, name := range names {
 		sources = append(sources, [2]string{name, o.Files[name]})
 	}
+	// До первого запроса: нечитаемый файл не заводит задание и не выдаётся за обрыв связи.
 	for _, s := range sources {
-		if info, err := os.Stat(s[1]); err != nil || info.IsDir() {
-			return nil, &Error{Kind: KindFileRejected, Code: "file_missing", Message: "file not found: " + s[1], Field: s[0]}
+		if err := checkSource(s[0], s[1]); err != nil {
+			return nil, err
 		}
 	}
 	project := c.project
@@ -379,7 +391,7 @@ func (c *Client) Upload(ctx context.Context, file string, o *CreateOptions) (*Up
 			target = issued.Upload.Video
 		}
 		if err := c.put(ctx, target, s[1]); err != nil {
-			return nil, err
+			return nil, ofTask(err, issued.Task)
 		}
 	}
 	return &Upload{Task: issued.Task, State: issued.State, ExpiresAt: issued.ExpiresAt}, nil
@@ -439,18 +451,61 @@ func (c *Client) put(ctx context.Context, target slot, path string) error {
 	}
 }
 
+// checkSource - файл есть и читается.
+func checkSource(name, path string) error {
+	info, err := os.Stat(path)
+	if os.IsNotExist(err) || (err == nil && info.IsDir()) {
+		return &Error{Kind: KindFileRejected, Code: "file_missing", Message: "file not found: " + path, Field: name}
+	}
+	if err != nil {
+		return unreadable(name, err)
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return unreadable(name, err)
+	}
+	defer file.Close()
+	if _, err = file.Read(make([]byte, 1)); err != nil && err != io.EOF {
+		return unreadable(name, err)
+	}
+	return nil
+}
+
+// unreadable - ошибка чтения своего файла: не обрыв связи, повтор её не исправит.
+func unreadable(field string, cause error) error {
+	return &Error{Kind: KindFileRejected, Code: "file_unreadable", Message: "the file cannot be read: " + cause.Error(), Field: field, cause: cause}
+}
+
+// diskBody запоминает ошибку чтения файла: http.Client вернул бы её как сбой связи. Поле названо, а не встроено:
+// иначе io.Copy взял бы WriteTo файла в обход Read.
+type diskBody struct {
+	file   *os.File
+	failed atomic.Pointer[error]
+}
+
+func (b *diskBody) Read(p []byte) (int, error) {
+	n, err := b.file.Read(p)
+	if err != nil && err != io.EOF {
+		b.failed.Store(&err)
+	}
+	return n, err
+}
+
+func (b *diskBody) Close() error { return b.file.Close() }
+
 // putOnce - одна попытка: причина обрыва (повторить) или окончательная ошибка.
 func (c *Client) putOnce(ctx context.Context, target slot, path string) (error, error) {
 	file, err := os.Open(path)
 	if err != nil {
-		return nil, &Error{Kind: KindFileRejected, Code: "file_missing", Message: err.Error(), cause: err}
+		return nil, unreadable("", err)
 	}
 	defer file.Close()
 	info, err := file.Stat()
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, "PUT", target.URL, file)
+	body := &diskBody{file: file}
+	req, err := http.NewRequestWithContext(ctx, "PUT", target.URL, body)
 	if err != nil {
 		return nil, err
 	}
@@ -462,6 +517,12 @@ func (c *Client) putOnce(ctx context.Context, target slot, path string) (error, 
 		req.Body = http.NoBody
 	}
 	reply, err := c.http.Do(req)
+	if failed := body.failed.Load(); failed != nil {
+		if err == nil {
+			reply.Body.Close()
+		}
+		return nil, unreadable("", *failed)
+	}
 	if err != nil {
 		return err, nil
 	}
@@ -480,7 +541,7 @@ func (c *Client) putOnce(ctx context.Context, target slot, path string) (error, 
 func (c *Client) Quote(ctx context.Context, task string) (*Quote, error) {
 	var out Quote
 	_, err := c.call(ctx, "POST", "/quote", map[string]string{"task": task}, &out, 0)
-	return &out, err
+	return &out, ofTask(err, task)
 }
 
 // Confirm - «файл на месте»: сервер проверяет файл, считает цену, списывает кредиты и запускает задание. Ответ 202 -
@@ -488,7 +549,7 @@ func (c *Client) Quote(ctx context.Context, task string) (*Quote, error) {
 func (c *Client) Confirm(ctx context.Context, task string) (*Confirmation, error) {
 	var out Confirmation
 	_, err := c.call(ctx, "POST", "/tasks/"+task+"/confirm", nil, &out, 0)
-	return &out, err
+	return &out, ofTask(err, task)
 }
 
 // Create - адрес, передача и подтверждение: задание запущено или ждёт в очереди.
@@ -504,12 +565,18 @@ func (c *Client) Create(ctx context.Context, file string, o *CreateOptions) (*Co
 func (c *Client) Status(ctx context.Context, task string) (*Task, error) {
 	var out Task
 	_, err := c.call(ctx, "GET", "/tasks/"+task, nil, &out, 0)
-	return &out, err
+	return &out, ofTask(err, task)
 }
 
 // Wait ждёт готовности. По умолчанию без предела по времени, в том числе в очереди (waiting); timeout - свой срок
-// (ошибка KindWaitTimeout, задание продолжается). Обрыв связи не ошибка: запросы хода повторяются. Отмена ctx прерывает ожидание.
+// (ошибка KindWaitTimeout, задание продолжается). Обрыв связи и ответы 500-504 не ошибка: запросы хода повторяются.
+// Отмена ctx прерывает ожидание. В любой ошибке - номер задания (Error.Task).
 func (c *Client) Wait(ctx context.Context, task string, on func(Progress), timeout time.Duration) (*Task, error) {
+	current, err := c.wait(ctx, task, on, timeout)
+	return current, ofTask(err, task)
+}
+
+func (c *Client) wait(ctx context.Context, task string, on func(Progress), timeout time.Duration) (*Task, error) {
 	var deadline time.Time
 	if timeout > 0 {
 		deadline = time.Now().Add(timeout)
@@ -521,24 +588,25 @@ func (c *Client) Wait(ctx context.Context, task string, on func(Progress), timeo
 		_, err := c.call(ctx, "GET", "/tasks/"+task, nil, &current, 1)
 		if err != nil {
 			if IsKind(err, KindRateLimited) && ctx.Err() == nil {
-				// Опрос чаще раза в 2 секунды: выполнить пожелание сервера (RetryAfter), а не падать.
-				wait := c.minPoll
-				var refused *Error
-				if errors.As(err, &refused) && refused.RetryAfter != nil {
-					wait = max(wait, seconds(*refused.RetryAfter))
-				}
-				if perr := pause(ctx, wait, deadline, task); perr != nil {
+				if perr := c.pauseRefusedPoll(ctx, err, deadline, task); perr != nil {
 					return nil, perr
 				}
 				continue
 			}
-			if !IsKind(err, KindConnectionLost) || ctx.Err() != nil {
+			// Сбой сервера не теряет оплаченное задание.
+			var failure *Error
+			broken := errors.As(err, &failure) && failure.Status >= 500
+			if !(broken || IsKind(err, KindConnectionLost)) || ctx.Err() != nil {
 				return nil, err
 			}
 			lost++
 			text := reconnecting
 			watch.emit(watch.percent(), "reconnecting", &text, nil)
-			if perr := pause(ctx, c.backoff(min(lost, 6)), deadline, task); perr != nil {
+			delay := c.backoff(min(lost, 6))
+			if broken {
+				delay = max(delay, c.minPoll)
+			}
+			if perr := pause(ctx, delay, deadline, task); perr != nil {
 				return nil, perr
 			}
 			continue
@@ -562,6 +630,16 @@ func (c *Client) Wait(ctx context.Context, task string, on func(Progress), timeo
 			return nil, perr
 		}
 	}
+}
+
+// pauseRefusedPoll: опрос чаще раза в 2 секунды - выполнить пожелание сервера (RetryAfter), а не падать.
+func (c *Client) pauseRefusedPoll(ctx context.Context, err error, deadline time.Time, task string) error {
+	wait := c.minPoll
+	var refused *Error
+	if errors.As(err, &refused) && refused.RetryAfter != nil {
+		wait = max(wait, seconds(*refused.RetryAfter))
+	}
+	return pause(ctx, wait, deadline, task)
 }
 
 func pause(ctx context.Context, d time.Duration, deadline time.Time, task string) error {
@@ -596,14 +674,27 @@ func (c *Client) Download(ctx context.Context, taskOrURL, path string) (string, 
 	link := taskOrURL
 	if _, err := url.ParseRequestURI(taskOrURL); err != nil || !strings.HasPrefix(taskOrURL, "http") {
 		current, serr := c.Status(ctx, taskOrURL)
+		// Сразу после Wait этот запрос статуса идёт раньше, чем разрешает сервер.
+		for IsKind(serr, KindRateLimited) && ctx.Err() == nil {
+			if perr := c.pauseRefusedPoll(ctx, serr, time.Time{}, taskOrURL); perr != nil {
+				return "", ofTask(perr, taskOrURL)
+			}
+			current, serr = c.Status(ctx, taskOrURL)
+		}
 		if serr != nil {
 			return "", serr
 		}
 		if current.State != "done" || current.URL == nil {
 			return "", &Error{Kind: KindRequestFailed, Code: "not_ready", Message: "the video is not ready: " + current.State, Task: taskOrURL}
 		}
-		link = *current.URL
+		saved, err := c.save(ctx, *current.URL, path)
+		return saved, ofTask(err, taskOrURL)
 	}
+	return c.save(ctx, link, path)
+}
+
+// save - скачивание по ссылке с повторами.
+func (c *Client) save(ctx context.Context, link, path string) (string, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return "", err
 	}
@@ -637,6 +728,9 @@ func (c *Client) downloadOnce(ctx context.Context, link, path string) (error, er
 		return err, nil
 	}
 	defer reply.Body.Close()
+	if reply.StatusCode >= 500 {
+		return fmt.Errorf("HTTP %d", reply.StatusCode), nil
+	}
 	if reply.StatusCode >= 400 {
 		return nil, &Error{Kind: KindRequestFailed, Code: fmt.Sprintf("download_%d", reply.StatusCode), Message: fmt.Sprintf("download refused: HTTP %d", reply.StatusCode), Status: reply.StatusCode}
 	}
@@ -660,11 +754,12 @@ func (c *Client) downloadOnce(ctx context.Context, link, path string) (error, er
 func (c *Client) Cancel(ctx context.Context, task string) (*Cancelled, error) {
 	var out Cancelled
 	_, err := c.call(ctx, "POST", "/tasks/"+task+"/cancel", nil, &out, 0)
-	return &out, err
+	return &out, ofTask(err, task)
 }
 
 // CancelMany - отмена пачкой: до 100 номеров за запрос, длинный список библиотека делит сама. Отказ по номеру
 // (not_found) - в CancelItem.Error, а не ошибка. Возвращает результаты по номерам и баланс после последней пачки.
+// При ошибке очередной пачки результаты уже отменённых заданий возвращаются вместе с ошибкой.
 func (c *Client) CancelMany(ctx context.Context, tasks []string) ([]CancelItem, float64, error) {
 	items := make([]CancelItem, 0, len(tasks))
 	balance := 0.0
@@ -708,7 +803,11 @@ type File struct {
 // CreateMany создаёт видео из череды файлов, которую вызывающий подаёт в канал files любой длины и закрывает по концу.
 // Одновременно идёт не больше concurrency заданий (по умолчанию 100 - пул потоков аккаунта); файлы берутся по одному,
 // память от числа файлов не растёт. Итоги приходят по мере готовности; канал итогов закрывается, когда все файлы
-// обработаны или ctx отменён. Ошибка файла - в Outcome.Err.
+// обработаны или ctx отменён. Ошибка файла - в Outcome.Err, номер задания - в поле Task этой ошибки.
+//
+// Отказ по пределу (rate_limited, too_many_uploads) - не ошибка файла: библиотека
+// ждёт срок сервера и повторяет тот же шаг, новые файлы на это время не берёт. Функция on получает состояние
+// rate_limited. Отмена ctx прерывает это ожидание.
 func (c *Client) CreateMany(ctx context.Context, files <-chan File, concurrency int, timeout time.Duration, on func(Progress)) <-chan Outcome {
 	if concurrency < 1 {
 		concurrency = 100
@@ -718,8 +817,17 @@ func (c *Client) CreateMany(ctx context.Context, files <-chan File, concurrency 
 		defer close(out)
 		var group sync.WaitGroup
 		slots := make(chan struct{}, concurrency)
+		closed := &gate{}
 	feed:
 		for {
+			select {
+			case <-ctx.Done():
+				break feed
+			case slots <- struct{}{}:
+			}
+			if closed.wait(ctx) != nil {
+				break
+			}
 			select {
 			case <-ctx.Done():
 				break feed
@@ -727,12 +835,11 @@ func (c *Client) CreateMany(ctx context.Context, files <-chan File, concurrency 
 				if !ok {
 					break feed
 				}
-				slots <- struct{}{}
 				group.Add(1)
 				go func(item File) {
 					defer group.Done()
 					defer func() { <-slots }()
-					task, err := c.CreateAndWait(ctx, item.Path, &CreateOptions{Files: item.Files, OnProgress: on, Timeout: timeout})
+					task, err := c.one(ctx, closed, item, timeout, on)
 					out <- Outcome{File: item.Path, Task: task, Err: err}
 				}(item)
 			}
@@ -740,6 +847,81 @@ func (c *Client) CreateMany(ctx context.Context, files <-chan File, concurrency 
 		group.Wait()
 	}()
 	return out
+}
+
+// one - один файл череды: адрес и передача, подтверждение, ожидание.
+func (c *Client) one(ctx context.Context, closed *gate, item File, timeout time.Duration, on func(Progress)) (*Task, error) {
+	var up *Upload
+	err := c.through(ctx, closed, on, "", func() (err error) {
+		up, err = c.Upload(ctx, item.Path, &CreateOptions{Files: item.Files, OnProgress: on})
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	err = c.through(ctx, closed, on, up.Task, func() error {
+		_, err := c.Confirm(ctx, up.Task)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return c.Wait(ctx, up.Task, on, timeout)
+}
+
+// gate - общая пауза череды после отказа по пределу: пока срок сервера не вышел, новые файлы не берутся и шаги ждут.
+type gate struct {
+	mu    sync.Mutex
+	until time.Time
+}
+
+func (g *gate) hold(d time.Duration) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if next := time.Now().Add(d); next.After(g.until) {
+		g.until = next
+	}
+}
+
+// wait ждёт конца паузы; ошибка - отмена ctx.
+func (g *gate) wait(ctx context.Context) error {
+	for {
+		g.mu.Lock()
+		left := time.Until(g.until)
+		g.mu.Unlock()
+		if left <= 0 {
+			return ctx.Err()
+		}
+		if err := sleep(ctx, left); err != nil {
+			return err
+		}
+	}
+}
+
+// through - шаг череды через общую паузу: отказ по пределу ждёт срок сервера и повторяет тот же шаг.
+func (c *Client) through(ctx context.Context, closed *gate, on func(Progress), task string, step func() error) error {
+	var refusal *Error
+	for {
+		if err := closed.wait(ctx); err != nil {
+			if refusal != nil {
+				return refusal
+			}
+			return ofTask(err, task)
+		}
+		err := step()
+		if !IsKind(err, KindRateLimited) || !errors.As(err, &refusal) {
+			return err
+		}
+		delay := limitPause
+		if refusal.RetryAfter != nil && *refusal.RetryAfter > 0 {
+			delay = seconds(*refusal.RetryAfter)
+		}
+		closed.hold(max(delay, c.retryDelay))
+		if on != nil {
+			text := refusal.Message
+			on(Progress{State: "rate_limited", Text: &text, Task: task})
+		}
+	}
 }
 
 type watcher struct {

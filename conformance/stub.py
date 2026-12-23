@@ -4,7 +4,10 @@
 `cancel_many`, `quote`, `balance`, `download`) есть список шагов; n-й запрос получает n-й шаг, последний шаг
 повторяется.
 Шаг - ответ `{status, headers, body}` или обрыв связи `{fault}`; `times` повторяет шаг несколько раз.
-Режим `auto` ведёт задания сам: пул потоков, очередь `waiting`, готово со второго опроса.
+Шаг `{echo: true}` у `cancel_many` отменяет присланные номера, у `download` отдаёт готовый файл.
+Режим `auto` ведёт задания сам: пул потоков, очередь `waiting`, готово со второго опроса. Ключи `confirm_limit` и
+`upload_limit` - предел подтверждений и адресов в окне `window` секунд: сверх него 429 `rate_limited` или
+`too_many_uploads` с `retry_after` до конца окна.
 
 Все запросы записываются: скрипт проверки по ним смотрит, что библиотека не прислала хэш, размер, тип и ключ повтора.
 Сервер слушает только адрес 127.0.0.1.
@@ -24,7 +27,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, cast
 
 READY = b"ready video bytes"
-API = "/api/v1/video"
+API = "/api/v1"
 _CHUNK = 1 << 20
 
 
@@ -81,11 +84,19 @@ class Stub:
         self.opened = 0
         self.open_now: set[str] = set()
         self.max_open = 0
+        #: Окно предела: когда началось, сколько принято по каждому пределу, кому отказано.
+        self.window_from = 0.0
+        self.taken: dict[str, int] = {}
+        self.refused: set[str] = set()
+        self.max_refused = 0
         self.not_scripted: list[str] = []
         stub = self
 
         class Handler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
+            #: Заголовки и тело уходят одним пакетом: при повторном использовании соединения две записи подряд ждут
+            #: отложенного подтверждения клиента около 40 мс на запрос.
+            wbufsize = 1 << 16
 
             def log_message(self, format: str, *args: object) -> None:
                 pass
@@ -215,11 +226,11 @@ class Stub:
         handler.wfile.write(payload)
 
     def answer(self, route: str, request: Request, step: dict[str, Any] | None) -> tuple[int, dict[str, str], bytes]:
-        if route == "download" and step is None:
+        if route == "download" and (step is None or step.get("echo")):
             return 200, {"Content-Type": "video/mp4"}, READY
         if self.auto is not None and step is None:
             return self.auto_answer(route, request)
-        if route == "cancel_many" and step is None:
+        if route == "cancel_many" and (step is None or step.get("echo")):
             return self.echo_cancel_many(request)
         if step is None:
             with self.lock:
@@ -246,11 +257,33 @@ class Stub:
 
     # --- режим `auto`: задания ведёт сам сервер ---------------------------------------------------------------------
 
+    def over_limit(self, name: str, code: str, who: str) -> tuple[int, dict[str, str], bytes] | None:
+        """Отказ по пределу окна (вызывается под замком) или `None`: запрос принят и засчитан."""
+        auto = self.auto or {}
+        limit = auto.get(f"{name}_limit")
+        if limit is None:
+            return None
+        window = float(auto["window"])
+        now = time.monotonic()
+        if now - self.window_from >= window:
+            self.window_from, self.taken, self.refused = now, {}, set()
+        if self.taken.get(name, 0) < int(limit):
+            self.taken[name] = self.taken.get(name, 0) + 1
+            return None
+        self.refused.add(who)
+        self.max_refused = max(self.max_refused, len(self.refused))
+        left = round(self.window_from + window - now, 3)
+        body = {"error": {"code": code, "message": "the limit of the window", "retry_after": max(left, 0.001)}}
+        return 429, {"Content-Type": "application/json"}, json.dumps(body).encode()
+
     def auto_answer(self, route: str, request: Request) -> tuple[int, dict[str, str], bytes]:
         pool = int((self.auto or {}).get("pool", 100))
         head = {"Content-Type": "application/json"}
         with self.lock:
             if route == "uploads":
+                # Кто получил отказ в адресе, ещё не назван: один отказ - одна попытка.
+                if refusal := self.over_limit("upload", "too_many_uploads", f"address {len(self.refused)}"):
+                    return refusal
                 self.opened += 1
                 task = f"a{self.opened}"
                 self.open_now.add(task)
@@ -263,6 +296,8 @@ class Stub:
                 return 200, {}, b""
             task = request.path.split("/")[2] if request.path.startswith("/tasks/") else ""
             if route == "confirm":
+                if refusal := self.over_limit("confirm", "rate_limited", task):
+                    return refusal
                 base: dict[str, Any] = {"task": task, "price": 1.0, "balance": 50.0, "warnings": [], "retry_after": 0}
                 if self.running < pool:
                     self.running += 1
