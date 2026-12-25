@@ -127,6 +127,11 @@ type (
 		Reason        *Reason  `json:"reason"`
 		RetryAfter    *float64 `json:"retry_after"`
 	}
+	// Project - проект аккаунта: Number передаётся в поле Project настроек, Name - название проекта.
+	Project struct {
+		Number int    `json:"number"`
+		Name   string `json:"name"`
+	}
 	Balance struct {
 		Balance   float64  `json:"balance"`
 		Remaining *float64 `json:"remaining"`
@@ -338,6 +343,17 @@ func (c *Client) serverPause(e *Error, waited int) (time.Duration, bool) {
 		return min(d, maxServerPause), true
 	}
 	return 0, false
+}
+
+// Projects - проекты аккаунта (не более 100): номер и название каждого.
+func (c *Client) Projects(ctx context.Context) ([]Project, error) {
+	var out struct {
+		Projects []Project `json:"projects"`
+	}
+	if _, err := c.call(ctx, "GET", "/projects", nil, &out, 0); err != nil {
+		return nil, err
+	}
+	return out.Projects, nil
 }
 
 // Balance - свободные кредиты и остаток суточного предела API-ключа (Remaining; nil - предела нет).

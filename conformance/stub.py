@@ -1,7 +1,7 @@
 """Тестовый сервер по контракту публичного API «Видео» для проверки библиотек клиента.
 
 Сервер выполняет сценарий из `scenarios.json`: у каждого метода (`uploads`, `put`, `confirm`, `status`, `cancel`,
-`cancel_many`, `quote`, `balance`, `download`) есть список шагов; n-й запрос получает n-й шаг, последний шаг
+`cancel_many`, `quote`, `balance`, `projects`, `download`) есть список шагов; n-й запрос получает n-й шаг, последний шаг
 повторяется.
 Шаг - ответ `{status, headers, body}` или обрыв связи `{fault}`; `times` повторяет шаг несколько раз.
 Шаг `{echo: true}` у `cancel_many` отменяет присланные номера, у `download` отдаёт готовый файл.
@@ -129,8 +129,8 @@ class Stub:
             return "put"
         if method == "GET" and short.startswith("/get/"):
             return "download"
-        if method == "GET" and short == "/balance":
-            return "balance"
+        if method == "GET" and short in {"/balance", "/projects"}:
+            return short[1:]
         if method == "POST" and short == "/uploads":
             return "uploads"
         if method == "POST" and short == "/quote":

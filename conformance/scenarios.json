@@ -23,7 +23,8 @@
     "quote": {"price": 1.24, "reserve": 1.24, "parts": {"gp": 0.62, "complexity": 2.0, "video": 1.24, "similarity_check": 0},
       "balance": 100.0, "remaining": null, "enough": true, "warnings": []},
     "balance": {"balance": 100.0, "remaining": 40.0},
-    "cancel": {"task": "t1", "state": "cancelled", "refunded": 0.62, "balance": 99.38}
+    "cancel": {"task": "t1", "state": "cancelled", "refunded": 0.62, "balance": 99.38},
+    "projects": {"projects": [{"number": 1, "name": "My project"}, {"number": 3, "name": "Второй проект"}]}
   },
   "scenarios": [
     {
@@ -91,6 +92,18 @@
           {"ok": true, "value": {"task": "t1", "refunded": 0.0}}
         ],
         "routes": ["GET /balance", "POST /uploads", "PUT /put/t1-video", "POST /quote", "POST /tasks/t1/confirm", "GET /tasks/t1", "GET /tasks/t1", "GET /get/t1-result", "POST /tasks/t1/cancel"]
+      }
+    },
+    {
+      "name": "projects",
+      "ops": [{"op": "projects"}, {"op": "projects"}],
+      "server": {"projects": [{"status": 200, "body": {"@": "projects"}}, {"status": 200, "body": {"projects": []}}]},
+      "expect": {
+        "results": [
+          {"ok": true, "value": {"projects": [{"number": 1, "name": "My project"}, {"number": 3, "name": "Второй проект"}]}},
+          {"ok": true, "value": {"projects": []}}
+        ],
+        "routes": ["GET /projects", "GET /projects"]
       }
     },
     {

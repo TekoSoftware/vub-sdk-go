@@ -217,6 +217,12 @@ func run(ctx context.Context, op map[string]any) (any, error) {
 			return nil, err
 		}
 		return map[string]any{"items": items, "balance": balance}, nil
+	case "projects":
+		projects, err := client.Projects(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"projects": projects}, nil
 	case "balance":
 		return client.Balance(ctx)
 	case "create_many":
